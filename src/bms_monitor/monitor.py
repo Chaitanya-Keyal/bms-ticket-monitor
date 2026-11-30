@@ -63,8 +63,12 @@ def check_watch(client: BmsClient, watch: Watch, pause: Callable[[], None] = lam
         if variant.code in prefetched:
             first = prefetched[variant.code]
         else:
+            # Ask for a watched date straight away: without one BMS answers with its first
+            # date, which costs an extra request whenever that isn't a date we watch. A
+            # date without shows falls back to the first date, so nothing is missed.
             pause()
-            first = client.showtimes(page.region, variant.code, referer=referer)
+            first = client.showtimes(page.region, variant.code, watch.dates[0] if watch.dates else "",
+                                     referer=referer)
         result.activated = result.activated or first.activated
         if not first.open:
             continue  # listed version without shows in this city yet
@@ -167,6 +171,27 @@ class Monitor:
         self.send = send
         self._last_scan: dict[str, float] = {}
         self._open: dict[str, bool] = {}
+        self._backups: dict[str, dict] = {}
+        self._probed = 0.0
+
+    PROBE_EVERY = 300
+
+    def probe_backups(self) -> None:
+        """Every PROBE_EVERY seconds, check each backup route actually gets through (a phone can
+        stay "online" with its exit node switched off), for status.json."""
+        probe = getattr(self.client, "probe_backups", None)
+        if probe is None or time.monotonic() - self._probed < self.PROBE_EVERY and self._probed:
+            return
+        self._probed = time.monotonic()
+        now = int(time.time())
+        for route, error in probe().items():
+            old = self._backups.get(route) or {}
+            if error and not old.get("error"):
+                log.warning("backup route %s is not working: %s", route, error)
+            elif not error and old.get("error"):
+                log.info("backup route %s works again", route)
+            self._backups[route] = {"ok": error is None, "error": error, "checked": now,
+                                    "down_since": (old.get("down_since") or now) if error else None}
 
     def due(self, watch: Watch) -> bool:
         """Every tick until booking opens and for open_fast_for seconds after (when cinemas and the
@@ -183,6 +208,7 @@ class Monitor:
 
     def tick(self) -> list[Result]:
         try:
+            self.probe_backups()
             return self._tick()
         finally:
             self.write_status()
@@ -198,6 +224,7 @@ class Monitor:
             "last_error": error,
             "route": getattr(self.client, "last_route", "direct"),
             "direct_blocked": bool(getattr(self.client, "direct_blocked", False)),
+            "backups": self._backups,
             "watches": [{"name": n, "open": o} for n, o in self._open.items()],
         }
         path = self.settings.state_db.parent / "status.json"

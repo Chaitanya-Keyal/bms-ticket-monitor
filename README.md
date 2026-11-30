@@ -91,10 +91,19 @@ Settings are environment variables; see [.env.example](.env.example).
 - BookMyShow sits behind Cloudflare's bot protection. Requests use `curl_cffi`
   with a Chrome fingerprint, one cookie session and Indian English headers.
   Cookies are saved, so restarts keep an accepted session. Datacenter IPs may
-  still get blocked; `BMS_PROXY` adds a backup route (e.g. a home connection)
-  that's used only while the direct one is blocked, so direct stays the main,
-  always-warm route.
+  still get blocked; `BMS_PROXY` adds backup routes (e.g. Cloudflare WARP, a home
+  or phone connection), tried in order and used only while the direct one is
+  blocked, so direct stays the main, always-warm route.
+- [`warp/`](warp/) runs a WARP backup for the monitor alone: a userspace WireGuard
+  client (wireproxy) offering a SOCKS5 proxy, no root or tun device. Make a free
+  account and profile once with the image's `tools` stage (`wgcf register --accept-tos`,
+  then `wgcf generate`), give the profile to the container as the `warp_profile`
+  secret, run it in the monitor's network namespace and set
+  `BMS_PROXY=warp=socks5h://127.0.0.1:1056`.
 - This is a personal tool. It makes one request per watched movie per minute
-  until booking opens, and a few more once it's open.
+  until booking opens. Once it's open, each check costs the movie page plus one
+  request per watched version and date, whatever the cinema filter (the API
+  lists every cinema at once), so narrow `languages`, `formats` and `dates` to
+  keep it small.
 - Tests run against saved responses in `tests/fixtures`:
   `pip install -e . pytest && pytest`. `scripts/capture.py` saves fresh ones.

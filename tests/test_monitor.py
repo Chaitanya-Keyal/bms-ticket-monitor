@@ -151,6 +151,19 @@ def test_open_finds_matches_and_trusts_show_dates():
     assert all(s.date_code == "20261112" for _, s in r.matches)
 
 
+def test_watched_dates_are_asked_for_directly():
+    # BMS answers with 12 Nov whatever date is asked; one request per watched date, none extra
+    client = FakeClient("page-open.html", "showtimes-open.json")
+    check_watch(client, watch(languages=["Telugu"], formats=["2D"], dates=["20261112"]))
+    api = [c for c in client.calls if c[0] == "showtimes"]
+    assert api and all(c[2] == "20261112" for c in api)
+    assert len(api) == len({c[1] for c in api})  # one request per version
+    client = FakeClient("page-open.html", "showtimes-open.json")
+    check_watch(client, watch(languages=["Telugu"], formats=["2D"], dates=["20261113", "20261112"]))
+    api = [c for c in client.calls if c[0] == "showtimes"]
+    assert all(c[2] in ("20261113", "20261112") for c in api)
+
+
 def test_monitor_sends_once_and_only_marks_after_success(tmp_path):
     wf = tmp_path / "watches.toml"
     wf.write_text('[[watch]]\nname = "R"\nurl = "https://in.bookmyshow.com/hyderabad/movies/ramayana/ET00451914"\n'
@@ -269,8 +282,8 @@ def _routes(monkeypatch, client, direct, backup):
     calls = []
 
     class S:
-        def __init__(self, proxied):
-            self.proxied = proxied
+        def __init__(self, route):
+            self.proxied = route != "direct"
             self.cookies = type("C", (), {"jar": []})()
 
         def get(self, url, **kw):
@@ -280,7 +293,7 @@ def _routes(monkeypatch, client, direct, backup):
                 raise cr.RequestsError("unreachable")
             return _Resp(outcome)
 
-    monkeypatch.setattr(client, "_session", lambda proxied: S(proxied))
+    monkeypatch.setattr(client, "_session", lambda route: S(route))
     return calls
 
 
@@ -298,10 +311,10 @@ def test_blocked_direct_retries_through_backup_and_stays_there(monkeypatch):
     client = BmsClient(proxy="socks5h://home:1080")
     calls = _routes(monkeypatch, client, direct=[403, 200], backup=[200, 200])
     client._get("https://x/a")
-    assert calls == ["direct", "backup"] and client.last_route == "backup"
+    assert calls == ["direct", "backup"] and client.last_route == "proxy"
     client._get("https://x/b")
     assert calls[-1] == "backup" and calls.count("direct") == 1  # no hammering a blocked route
-    client._direct_blocked_until = 0  # 30 minutes later
+    client._blocked_until.clear()  # 30 minutes later
     client._get("https://x/c")
     assert calls[-1] == "direct"
 
@@ -310,7 +323,7 @@ def test_blocked_with_backup_unreachable_is_an_error(monkeypatch):
     from bms_monitor.bms import BmsClient, Blocked
     client = BmsClient(proxy="socks5h://home:1080")
     _routes(monkeypatch, client, direct=[403], backup=["down"])
-    with pytest.raises(BmsError, match="backup route is unreachable"):
+    with pytest.raises(BmsError, match="no route works: direct blocked, proxy unreachable"):
         client._get("https://x/a")
     no_proxy = BmsClient()
     _routes(monkeypatch, no_proxy, direct=[403], backup=[])
@@ -325,6 +338,73 @@ def test_backup_going_away_falls_back_to_direct(monkeypatch):
     client._get("https://x/a")  # direct blocked -> backup
     client._get("https://x/b")  # backup gone -> try direct again
     assert calls == ["direct", "backup", "backup", "direct"] and client.last_route == "direct"
+
+
+def _multi_routes(monkeypatch, client, outcomes):
+    """outcomes: {route: [status or 'down', ...]}; returns the routes tried, in order."""
+    from curl_cffi import requests as cr
+    calls = []
+
+    class S:
+        def __init__(self, route):
+            self.route = route
+            self.cookies = type("C", (), {"jar": []})()
+
+        def get(self, url, **kw):
+            calls.append(self.route)
+            outcome = outcomes[self.route].pop(0)
+            if outcome == "down":
+                raise cr.RequestsError("unreachable")
+            return _Resp(outcome)
+
+    monkeypatch.setattr(client, "_session", lambda route: S(route))
+    return calls
+
+
+def test_backups_are_tried_in_order_and_skipped_while_out(monkeypatch):
+    from bms_monitor.bms import BmsClient, parse_proxies
+    assert parse_proxies("warp=socks5h://a:1, socks5h://b:2") == [("warp", "socks5h://a:1"), ("proxy", "socks5h://b:2")]
+    client = BmsClient(proxy="warp=socks5h://127.0.0.1:1056,phone=socks5h://127.0.0.1:1055")
+    calls = _multi_routes(monkeypatch, client, {"direct": [429, 200], "warp": ["down", 403], "phone": [200, 200, 200]})
+    client._get("https://x/a")
+    assert calls == ["direct", "warp", "phone"] and client.last_route == "phone" and client.direct_blocked
+    client._get("https://x/b")  # direct blocked, warp unreachable: straight to the phone
+    assert calls[3:] == ["phone"]
+    client._down_until.clear()  # 5 minutes later warp is retried, is blocked, and is skipped
+    client._get("https://x/c")
+    assert calls[4:] == ["warp", "phone"]
+    client._blocked_until.pop("direct")  # 30 minutes later
+    client._get("https://x/d")
+    assert calls[6:] == ["direct"] and client.last_route == "direct"
+
+
+def test_monitor_reports_backups_that_dont_work(tmp_path):
+    from bms_monitor.config import Settings
+    wf = tmp_path / "watches.toml"
+    wf.write_text("")
+    settings = Settings(wf, tmp_path / "s.db", 60, 0, None, None, "t", "c", None)
+
+    class Client(FakeClient):
+        result = {"warp": None, "phone": "ProxyError"}
+
+        def probe_backups(self):
+            return dict(self.result)
+
+    client = Client("page-open.html", "")
+    m = Monitor(settings, client, Store(settings.state_db), lambda msg: True)
+    m.tick()
+    st = json.loads((tmp_path / "status.json").read_text())
+    assert st["backups"]["warp"]["ok"] and not st["backups"]["phone"]["ok"]
+    since = st["backups"]["phone"]["down_since"]
+    m._probed -= m.PROBE_EVERY
+    m.tick()
+    st = json.loads((tmp_path / "status.json").read_text())
+    assert st["backups"]["phone"]["down_since"] == since  # still down since the first failure
+    client.result = {"warp": None, "phone": None}
+    m._probed -= m.PROBE_EVERY
+    m.tick()
+    st = json.loads((tmp_path / "status.json").read_text())
+    assert st["backups"]["phone"] == {**st["backups"]["phone"], "ok": True, "down_since": None}
 
 
 def test_cookies_survive_a_restart_and_expired_ones_are_dropped(tmp_path):
@@ -355,11 +435,11 @@ def test_http_errors_keep_the_session(monkeypatch, tmp_path):
         headers = {"cf-mitigated": "challenge"}
 
     client = BmsClient(cookie_dir=tmp_path)
-    session = client._session(False)
+    session = client._session("direct")
     monkeypatch.setattr(session, "get", lambda url, **kw: Resp())
     with pytest.raises(BmsError, match="cloudflare challenge"):
         client._get("https://in.bookmyshow.com/x")
-    assert client._sessions[False] is session  # cookies kept, not thrown away
+    assert client._sessions["direct"] is session  # cookies kept, not thrown away
     assert (tmp_path / "cookies-direct.json").exists()
 
 

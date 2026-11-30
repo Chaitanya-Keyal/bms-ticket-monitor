@@ -267,82 +267,113 @@ def parse_showtimes(payload: dict, code: str) -> Showtimes:
                      label=label, shows=shows, activated=True)
 
 
+def parse_proxies(value: str | None) -> list[tuple[str, str]]:
+    """BMS_PROXY: backup routes in the order they're tried, each optionally named:
+    'warp=socks5h://127.0.0.1:1056, phone=socks5h://127.0.0.1:1055'. A bare URL is
+    called "proxy" (then "proxy2", ...)."""
+    out: list[tuple[str, str]] = []
+    for entry in (value or "").split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        name, sep, url = entry.partition("=")
+        if not sep or "://" in name:
+            name, url = "", entry
+        name = name.strip() or ("proxy" if not any(n.startswith("proxy") for n, _ in out) else f"proxy{len(out) + 1}")
+        if name == "direct" or any(n == name for n, _ in out):
+            raise ValueError(f"BMS_PROXY: route name {name!r} is used twice or reserved")
+        out.append((name, url.strip()))
+    return out
+
+
 class BmsClient:
     """Fetches like one browser would: one cookie session, Chrome's fingerprint, Indian English.
 
     Cookies are kept like a browser keeps them: across errors, and (with cookie_dir) across
     restarts, one set per route.
 
-    The direct connection is the main route, so its cookies stay fresh. A proxy (e.g. a home
-    connection) is only a backup: when Cloudflare blocks the direct route, the same request
-    is retried through the proxy, and the proxy stays in front until direct is retried
-    DIRECT_RETRY_AFTER seconds later. If the proxy can't be reached it's skipped for
-    PROXY_RETRY_AFTER seconds.
+    The direct connection is the main route, so its cookies stay fresh. Proxies (e.g. WARP,
+    a home or phone connection) are only backups, tried in order: when Cloudflare blocks the
+    direct route, the same request is retried through the first backup that works, and the
+    backups stay in front until direct is retried BLOCKED_FOR seconds later. A backup that
+    is blocked too is skipped for BLOCKED_FOR seconds, one that can't be reached for
+    PROXY_RETRY_AFTER seconds. With every backup out, direct is tried anyway.
     """
 
     PROXY_RETRY_AFTER = 300
-    DIRECT_RETRY_AFTER = 1800
+    BLOCKED_FOR = DIRECT_RETRY_AFTER = 1800
     BLOCK_STATUSES = (403, 429, 503)
+    PROBE_URL = "https://www.cloudflare.com/cdn-cgi/trace"  # tiny, not BookMyShow
 
     def __init__(self, proxy: str | None = None, timeout: float = 20, cookie_dir: Path | None = None):
-        self.proxy = proxy
+        self.backups = dict(parse_proxies(proxy))
         self.timeout = timeout
         self.cookie_dir = cookie_dir
-        self._sessions: dict[bool, requests.Session] = {}
-        self._proxy_down_until = 0.0
-        self._direct_blocked_until = 0.0
+        self._sessions: dict[str, requests.Session] = {}
+        self._down_until: dict[str, float] = {}
+        self._blocked_until: dict[str, float] = {}
         self.last_route = "direct"
 
     @property
-    def direct_blocked(self) -> bool:
-        """True while the direct route is blocked and requests go through the backup."""
-        return time.monotonic() < self._direct_blocked_until
+    def proxy(self) -> str | None:
+        return next(iter(self.backups.values()), None)
 
-    def _cookie_file(self, proxied: bool) -> Path | None:
+    @property
+    def direct_blocked(self) -> bool:
+        """True while the direct route is blocked and requests go through a backup."""
+        return time.monotonic() < self._blocked_until.get("direct", 0)
+
+    def _cookie_file(self, route: str) -> Path | None:
         if self.cookie_dir is None:
             return None
-        return self.cookie_dir / f"cookies-{'proxy' if proxied else 'direct'}.json"
+        return self.cookie_dir / f"cookies-{route}.json"
 
-    def _session(self, proxied: bool) -> requests.Session:
-        if proxied not in self._sessions:
+    def _session(self, route: str) -> requests.Session:
+        if route not in self._sessions:
             session = requests.Session(
-                impersonate="chrome", proxy=self.proxy if proxied else None,
+                impersonate="chrome", proxy=self.backups.get(route),
                 headers={"Accept-Language": "en-IN,en-GB;q=0.9,en-US;q=0.8,en;q=0.7"})
-            load_cookies(session, self._cookie_file(proxied))
-            self._sessions[proxied] = session
-        return self._sessions[proxied]
+            load_cookies(session, self._cookie_file(route))
+            self._sessions[route] = session
+        return self._sessions[route]
+
+    def _usable(self, route: str, now: float) -> bool:
+        return now >= self._blocked_until.get(route, 0) and now >= self._down_until.get(route, 0)
 
     def _get(self, url: str, **kw):
         now = time.monotonic()
-        proxy_up = bool(self.proxy) and now >= self._proxy_down_until
-        direct_first = not proxy_up or now >= self._direct_blocked_until
-        if direct_first:
+        backups = [b for b in self.backups if self._usable(b, now)]
+        order = (["direct"] if self._usable("direct", now) or not backups else []) + backups
+        if "direct" not in order:
+            order.append("direct")  # every backup is out: blocked direct may have recovered
+        failed = []
+        for route in order:
             try:
-                return self._fetch(False, url, **kw)
-            except Blocked:
-                if not proxy_up:
+                return self._fetch(route, url, **kw)
+            except Blocked as e:
+                if not self.backups:
                     raise
-                log.warning("direct route blocked, using the backup route for %d s", self.DIRECT_RETRY_AFTER)
-                self._direct_blocked_until = now + self.DIRECT_RETRY_AFTER
-        try:
-            return self._fetch(True, url, **kw)
-        except ProxyDown as e:
-            log.warning("backup route unreachable (%s), skipping it for %d s", e, self.PROXY_RETRY_AFTER)
-            self._proxy_down_until = now + self.PROXY_RETRY_AFTER
-            if direct_first:
-                raise BmsError("blocked on the direct route and the backup route is unreachable") from e
-            return self._fetch(False, url, **kw)
+                if self._usable(route, now):
+                    log.warning("%s route blocked (%s), %s for %d s", route, e,
+                                "using the backups" if route == "direct" else "skipping it", self.BLOCKED_FOR)
+                self._blocked_until[route] = now + self.BLOCKED_FOR
+                failed.append(f"{route} blocked")
+            except ProxyDown as e:
+                log.warning("%s route unreachable (%s), skipping it for %d s", route, e, self.PROXY_RETRY_AFTER)
+                self._down_until[route] = now + self.PROXY_RETRY_AFTER
+                failed.append(f"{route} unreachable")
+        raise BmsError("no route works: " + ", ".join(failed))
 
-    def _fetch(self, proxied: bool, url: str, **kw):
-        session = self._session(proxied)
-        route = "backup" if proxied else "direct"
+    def _fetch(self, route: str, url: str, **kw):
+        session = self._session(route)
+        proxied = route != "direct"
         try:
             resp = session.get(url, timeout=self.timeout, **kw)
         except requests.RequestsError as e:
             if proxied:
                 raise ProxyDown(e.__class__.__name__) from e
             raise BmsError(f"request failed: {e}") from e
-        save_cookies(session, self._cookie_file(proxied))
+        save_cookies(session, self._cookie_file(route))
         if resp.status_code != 200:
             mitigated = resp.headers.get("cf-mitigated")
             msg = (f"HTTP {resp.status_code} from {urlparse(url).path} ({route}"
@@ -350,6 +381,21 @@ class BmsClient:
             raise Blocked(msg) if resp.status_code in self.BLOCK_STATUSES else BmsError(msg)
         self.last_route = route
         return resp
+
+    def probe_backups(self) -> dict[str, str | None]:
+        """Can each backup route reach the internet at all? None = yes, else the error.
+        A small non-BookMyShow page in a throwaway session, so it costs BMS nothing; a dead
+        backup is also skipped by real requests for PROXY_RETRY_AFTER seconds."""
+        out: dict[str, str | None] = {}
+        for route, proxy in self.backups.items():
+            try:
+                with requests.Session(impersonate="chrome", proxy=proxy) as s:
+                    s.get(self.PROBE_URL, timeout=self.timeout)
+                out[route] = None
+            except requests.RequestsError as e:
+                out[route] = e.__class__.__name__
+                self._down_until[route] = time.monotonic() + self.PROXY_RETRY_AFTER
+        return out
 
     def close(self) -> None:
         for session in self._sessions.values():
